@@ -25,11 +25,14 @@ it can do.
 """
 
 import contextlib
+import fcntl
 import json
 import os
 import signal
 import subprocess
+import threading
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -78,12 +81,50 @@ def _load():
     return {}
 
 
+@contextlib.contextmanager
+def _history_lock():
+    """Serialize read-modify-write of the shared history (#594).
+
+    Agents run in parallel worktrees and share one file (#435), so two writers
+    can load the same history and the later replace silently drops the earlier
+    one's update. The kernel releases `flock` if a holder dies, so a crashed
+    writer cannot wedge the others. Each open() is a separate file description,
+    so the lock also excludes threads inside one process.
+    """
+    HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    with open(HISTORY.with_name(f"{HISTORY.name}.lock"), "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def _save(history):
     HISTORY.parent.mkdir(parents=True, exist_ok=True)
     # Atomic: worktrees now share this file, and a torn read discards it all.
-    scratch = HISTORY.with_name(f"{HISTORY.name}.{os.getpid()}")
-    scratch.write_text(json.dumps(history, indent=2, sort_keys=True))
-    os.replace(scratch, HISTORY)
+    # Unique scratch per writer: two threads share a pid, and a shared scratch
+    # name let one writer's replace pull the file out from under the other
+    # (FileNotFoundError, #594).
+    scratch = HISTORY.with_name(
+        f"{HISTORY.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}")
+    try:
+        scratch.write_text(json.dumps(history, indent=2, sort_keys=True))
+        os.replace(scratch, HISTORY)
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
+def _update(family, change):
+    """Apply `change` to one family under the lock, then save (#594).
+
+    Loading before the lock would let two concurrent writers overwrite each
+    other's counts; the load, change and replace happen as one transaction.
+    """
+    with _history_lock():
+        history = _load()
+        change(history.setdefault(family, {}))
+        _save(history)
 
 
 def limit_for(family, floor=None):
@@ -112,12 +153,12 @@ def record(family, elapsed):
     `run_bounded` -- they need the child's output line by line -- but their
     bounds should tighten from measurement just the same.
     """
-    history = _load()
-    recorded = history.setdefault(family, {})
-    recorded["slowest"] = max(recorded.get("slowest", 0.0), elapsed)
-    recorded["last"] = elapsed
-    recorded["runs"] = recorded.get("runs", 0) + 1
-    _save(history)
+    def change(recorded):
+        recorded["slowest"] = max(recorded.get("slowest", 0.0), elapsed)
+        recorded["last"] = elapsed
+        recorded["runs"] = recorded.get("runs", 0) + 1
+
+    _update(family, change)
 
 
 class KilledEarly(Exception):
@@ -157,11 +198,11 @@ def _record_timeout(family, bound):
     Records `timeouts` beside it: a family that keeps expiring is a hang, and
     the count is what distinguishes that from a design that simply grew.
     """
-    history = _load()
-    recorded = history.setdefault(family, {})
-    recorded["slowest"] = max(recorded.get("slowest", 0.0), bound)
-    recorded["timeouts"] = recorded.get("timeouts", 0) + 1
-    _save(history)
+    def change(recorded):
+        recorded["slowest"] = max(recorded.get("slowest", 0.0), bound)
+        recorded["timeouts"] = recorded.get("timeouts", 0) + 1
+
+    _update(family, change)
 
 
 def run_bounded(command, *, family, cwd=None, env=None, capture=True,
